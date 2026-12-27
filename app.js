@@ -78,9 +78,84 @@ function bitsToBytes(bits) {
   return bytes;
 }
 
+/* ================= encrypted ChromaPulse packet (v2) =====================
+   [0x47][0x02][messageId][TTL][recipientTag 8B][AES-GCM IV 12B]
+   [ciphertext length][AES-GCM ciphertext+tag][CRC-8]
+   The optical layer transports these bytes unchanged, so Friends matching
+   and DTN carry/forward work independently of screen/camera timing. */
+const PACKET_MAGIC = 0x47, PACKET_VERSION = 0x02, ENCRYPTED_HEADER_BYTES = 25;
+const BROADCAST_SECRET = 'ghostsignal-public-broadcast-v2';
+const subtleCrypto = () => {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) throw new Error('WebCrypto AES-GCM needs HTTPS or localhost.');
+  return subtle;
+};
+const bytesToHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+const hexToBytes = (hex) => new Uint8Array((hex.match(/../g) || []).map((h) => parseInt(h, 16)));
+async function recipientTagForSecret(secret) {
+  const digest = await subtleCrypto().digest('SHA-256', new TextEncoder().encode('GhostSignal recipient:' + String(secret).trim()));
+  return new Uint8Array(digest).slice(0, 8);
+}
+async function aesKeyForSecret(secret) {
+  const material = await subtleCrypto().importKey('raw', new TextEncoder().encode(String(secret).trim()), 'PBKDF2', false, ['deriveKey']);
+  return subtleCrypto().deriveKey(
+    { name: 'PBKDF2', salt: new TextEncoder().encode('GhostSignal-ChromaPulse-v2'), iterations: 100000, hash: 'SHA-256' },
+    material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function encodeEncryptedPacket({ messageId, ttl, secret, text, sender = '' }) {
+  const plain = new TextEncoder().encode(JSON.stringify({ text, sender, ts: Date.now() }));
+  if (!text || new TextEncoder().encode(text).length > MAX_PAYLOAD) throw new Error(`Message must be 1..${MAX_PAYLOAD} UTF-8 bytes.`);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const key = await aesKeyForSecret(secret);
+  const cipher = new Uint8Array(await subtleCrypto().encrypt({ name: 'AES-GCM', iv }, key, plain));
+  if (cipher.length > 255) throw new Error('Encrypted packet is too large.');
+  const packet = new Uint8Array(ENCRYPTED_HEADER_BYTES + cipher.length + 1);
+  packet.set([PACKET_MAGIC, PACKET_VERSION, messageId & 0xff, ttl & 0xff], 0);
+  packet.set(await recipientTagForSecret(secret), 4);
+  packet.set(iv, 12);
+  packet[24] = cipher.length;
+  packet.set(cipher, ENCRYPTED_HEADER_BYTES);
+  packet[packet.length - 1] = crc8(packet.subarray(0, packet.length - 1));
+  return packet;
+}
+function parseEncryptedPacket(packet) {
+  if (!packet || packet.length < ENCRYPTED_HEADER_BYTES + 17) return { ok: false, reason: 'packet too short' };
+  if (packet[0] !== PACKET_MAGIC || packet[1] !== PACKET_VERSION) return { ok: false, reason: 'not a GhostSignal v2 packet' };
+  const cipherLength = packet[24];
+  if (packet.length !== ENCRYPTED_HEADER_BYTES + cipherLength + 1) return { ok: false, reason: 'length mismatch' };
+  const actual = crc8(packet.subarray(0, packet.length - 1));
+  if (actual !== packet[packet.length - 1]) return { ok: false, reason: 'CRC-8 mismatch' };
+  return {
+    ok: true, messageId: packet[2], ttl: packet[3],
+    recipientTag: packet.slice(4, 12), recipientTagHex: bytesToHex(packet.slice(4, 12)),
+    iv: packet.slice(12, 24), ciphertext: packet.slice(25, 25 + cipherLength),
+  };
+}
+async function decryptEncryptedPacket(packet, secret) {
+  const parsed = parseEncryptedPacket(packet);
+  if (!parsed.ok) return parsed;
+  const expectedTag = bytesToHex(await recipientTagForSecret(secret));
+  if (expectedTag !== parsed.recipientTagHex) return { ...parsed, ok: false, reason: 'recipient tag mismatch' };
+  try {
+    const key = await aesKeyForSecret(secret);
+    const plain = await subtleCrypto().decrypt({ name: 'AES-GCM', iv: parsed.iv }, key, parsed.ciphertext);
+    const payload = JSON.parse(new TextDecoder().decode(plain));
+    return { ok: true, ...parsed, text: payload.text, sender: payload.sender || '', ts: payload.ts };
+  } catch {
+    return { ...parsed, ok: false, reason: 'AES-GCM authentication failed' };
+  }
+}
+function packetFingerprint(packet) {
+  return `${packet[2]}:${bytesToHex(packet.slice(4, 12))}:${bytesToHex(packet.slice(12, 24))}`;
+}
+
 /* Allow Node unit tests to import the pure packet layer (no DOM needed). */
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { crc8, encodePacket, decodePacket, bytesToBits, bitsToBytes, MAX_PAYLOAD };
+  module.exports = {
+    crc8, encodePacket, decodePacket, bytesToBits, bitsToBytes, MAX_PAYLOAD,
+    encodeEncryptedPacket, parseEncryptedPacket, decryptEncryptedPacket,
+    recipientTagForSecret, packetFingerprint, BROADCAST_SECRET,
+  };
 }
 
 /* ============================ browser app ================================ */
@@ -96,6 +171,14 @@ if (typeof document !== 'undefined') {
     signalQ: $('signalQuality'), channelQ: $('channelQuality'), lock: $('lockState'),
     queueState: $('queueState'),
     statRx: $('statRx'), statTx: $('statTx'), statRelay: $('statRelay'), statCrc: $('statCrc'),
+    recipient: $('recipientSelect'), frameSpeed: $('frameSpeed'), repeatCount: $('repeatCount'),
+    opticalSend: $('opticalSendBtn'), opticalCancel: $('opticalCancelBtn'),
+    opticalStatus: $('opticalTxStatus'), camera: $('cameraBtn'), cameraVideo: $('cameraVideo'),
+    opticalCanvas: $('opticalCanvas'), calibrationPill: $('calibrationPill'),
+    opticalProgress: $('opticalProgress'), opticalConfidence: $('opticalConfidence'),
+    identityName: $('identityName'), identitySecret: $('identitySecret'),
+    friendName: $('friendName'), friendSecret: $('friendSecret'), friendsList: $('friendsList'),
+    dtnList: $('dtnList'), dtnState: $('dtnState'),
   };
 
   const state = {
@@ -527,9 +610,12 @@ if (typeof document !== 'undefined') {
     els.counter.className = bytes > MAX_PAYLOAD ? 'over' : '';
     els.byteFill.style.width = Math.min(100, bytes / MAX_PAYLOAD * 100) + '%';
     els.byteFill.className = bytes > MAX_PAYLOAD ? 'over' : '';
-    const totalSec = (PREAMBLE_MS + (3 + bytes + 1) * 8 * Number(els.bitRate.value)) / 1000;
-    els.eta.textContent = `≈ ${totalSec.toFixed(1)} s on air`;
+    const encryptedBytes = 25 + bytes + 64; // JSON envelope + AES-GCM tag estimate
+    const opticalSec = (600 + encryptedBytes * Number(els.frameSpeed?.value || 150)) *
+      Number(els.repeatCount?.value || 1) / 1000;
+    els.eta.textContent = `≈ ${opticalSec.toFixed(1)} s light pulse`;
     els.send.disabled = bytes === 0 || bytes > MAX_PAYLOAD || state.transmitting;
+    if (els.opticalSend) els.opticalSend.disabled = els.send.disabled;
   }
   els.input.addEventListener('input', refreshCounter);
   els.bitRate.addEventListener('change', () => {
@@ -592,6 +678,276 @@ if (typeof document !== 'undefined') {
   /* Default server URL: same origin when served by server.js / Render. */
   if (location.protocol.startsWith('http')) els.serverUrl.value = location.origin;
 
+  /* ================= Friends, DTN queue, ChromaPulse optical ============== */
+  const IDENTITY_KEY = 'ghostsignal_identity_v2';
+  const FRIENDS_KEY = 'ghostsignal_friends_v2';
+  const DTN_KEY = 'ghostsignal_dtn_queue_v2';
+  const randomCode = () => 'GS-' + [...crypto.getRandomValues(new Uint8Array(9))]
+    .map((b) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[b % 32]).join('').replace(/(.{4})(.{4})(.{4}).*/, '$1-$2-$3');
+  const loadJson = (key, fallback) => { try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; } };
+  const saveJson = (key, value) => localStorage.setItem(key, JSON.stringify(value));
+  const bytesToBase64 = (bytes) => btoa(String.fromCharCode(...bytes));
+  const base64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+  let identity = loadJson(IDENTITY_KEY, null);
+  if (!identity?.secret) {
+    identity = { name: '', secret: randomCode() };
+    saveJson(IDENTITY_KEY, identity);
+  }
+  let friends = loadJson(FRIENDS_KEY, []);
+  let dtnQueue = loadJson(DTN_KEY, []).filter((item) => item.expiresAt > Date.now());
+
+  async function renderFriends() {
+    els.identityName.value = identity.name || '';
+    els.identitySecret.value = identity.secret;
+    const selected = els.recipient.value;
+    els.recipient.innerHTML = '<option value="broadcast">Broadcast — anyone with GhostSignal</option>' +
+      friends.map((f) => `<option value="${f.id}">🔐 ${escapeHtml(f.name)}</option>`).join('');
+    els.recipient.value = [...els.recipient.options].some((o) => o.value === selected) ? selected : 'broadcast';
+    if (!friends.length) {
+      els.friendsList.innerHTML = '<li class="empty">No friends yet. Exchange codes in person, then add each other.</li>';
+      return;
+    }
+    const rows = [];
+    for (const friend of friends) {
+      const tag = bytesToHex(await recipientTagForSecret(friend.secret)).slice(0, 8);
+      rows.push(`<li><div class="msg-text">${escapeHtml(friend.name)}</div>
+        <div class="meta"><span class="tag">TAG ${tag}</span><span>AES-GCM ready</span>
+        <span class="mini-actions"><button type="button" data-remove-friend="${friend.id}">Remove</button></span></div></li>`);
+    }
+    els.friendsList.innerHTML = rows.join('');
+    els.friendsList.querySelectorAll('[data-remove-friend]').forEach((btn) => btn.addEventListener('click', async () => {
+      friends = friends.filter((f) => f.id !== btn.dataset.removeFriend);
+      saveJson(FRIENDS_KEY, friends); await renderFriends(); logEvent('Friend removed.');
+    }));
+  }
+
+  function renderDtn() {
+    dtnQueue = dtnQueue.filter((item) => item.expiresAt > Date.now());
+    saveJson(DTN_KEY, dtnQueue);
+    els.dtnState.textContent = `${dtnQueue.length} CARRIED`;
+    els.dtnState.className = 'chip' + (dtnQueue.length ? ' busy' : '');
+    els.dtnList.innerHTML = dtnQueue.length ? dtnQueue.map((item) => {
+      const packet = base64ToBytes(item.packet);
+      const parsed = parseEncryptedPacket(packet);
+      return `<li><div class="msg-text">Encrypted packet #${parsed.messageId}</div>
+        <div class="meta"><span class="tag pending">CARRYING</span><span>TTL ${parsed.ttl}</span>
+        <span>tag ${parsed.recipientTagHex.slice(0, 8)}</span><span>${packet.length} bytes</span>
+        <span>expires ${new Date(item.expiresAt).toLocaleDateString()}</span></div></li>`;
+    }).join('') : '<li class="empty">No carried packets. Valid optical packets for other people land here.</li>';
+  }
+
+  function enqueueDtn(packet) {
+    const fingerprint = packetFingerprint(packet);
+    if (dtnQueue.some((item) => item.fingerprint === fingerprint)) return false;
+    dtnQueue.push({
+      fingerprint, packet: bytesToBase64(packet), receivedAt: Date.now(),
+      expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000, attempts: 0,
+    });
+    renderDtn();
+    return true;
+  }
+
+  const opticalTx = new ChromaPulse.Transmitter({
+    clockEl: $('opticalClock'),
+    cellEls: [$('cell0'), $('cell1'), $('cell2'), $('cell3')],
+    statusEl: els.opticalStatus,
+    progressEl: els.txFill,
+  });
+  let wakeLock = null;
+
+  async function transmitOpticalPacket(packet, label) {
+    if (state.transmitting) { logEvent('Optical TX busy — wait or cancel.'); return false; }
+    state.transmitting = true;
+    els.opticalSend.disabled = true; els.send.disabled = true;
+    els.txState.textContent = 'LIGHT TX'; els.txState.className = 'chip busy';
+    try {
+      await opticalTx.transmit(packet, {
+        frameMs: Number(els.frameSpeed.value),
+        repeats: Number(els.repeatCount.value),
+      });
+      logEvent(`ChromaPulse TX ${label}: ${packet.length} encrypted bytes, no sound.`);
+      return true;
+    } catch (err) {
+      logEvent('⚠ ' + err.message);
+      els.opticalStatus.textContent = err.message.toUpperCase();
+      return false;
+    } finally {
+      state.transmitting = false;
+      els.opticalSend.disabled = false; refreshCounter();
+      els.txState.textContent = 'IDLE'; els.txState.className = 'chip';
+    }
+  }
+
+  async function sendOpticalMessage() {
+    const text = els.input.value.trim();
+    if (!text) { logEvent('Nothing to send — type a message first.'); return; }
+    const friend = friends.find((f) => f.id === els.recipient.value);
+    const secret = friend ? friend.secret : BROADCAST_SECRET;
+    const messageId = Math.floor(Math.random() * 256);
+    let packet;
+    try {
+      packet = await encodeEncryptedPacket({
+        messageId, ttl: 3, secret, text,
+        sender: identity.name || 'GhostSignal user',
+      });
+    } catch (err) { logEvent('⚠ ' + err.message); return; }
+    state.seenPackets ??= new Set();
+    state.seenPackets.add(packetFingerprint(packet));
+    if (await transmitOpticalPacket(packet, friend ? `to ${friend.name}` : 'broadcast')) {
+      state.stats.tx++; updateStats(); state.lastMessage = text;
+      addLog('tx', text, `<span class="tag">LIGHT SENT</span><span>${nowTime()}</span><span>ID ${messageId}</span>` +
+        `<span>${friend ? '🔐 ' + escapeHtml(friend.name) : 'broadcast'}</span><span>${packet.length} encrypted bytes</span>`);
+    }
+  }
+
+  async function handleOpticalPacket(packet, confidence) {
+    const parsed = parseEncryptedPacket(packet);
+    if (!parsed.ok) {
+      state.stats.crc++; updateStats();
+      addLog('error', '⚠ Optical packet rejected', `<span class="tag">CRC ERROR</span><span>${nowTime()}</span><span>${escapeHtml(parsed.reason)}</span>`);
+      logEvent('Optical CRC-8 failed: ' + parsed.reason);
+      return;
+    }
+    state.seenPackets ??= new Set();
+    const fingerprint = packetFingerprint(packet);
+    const duplicate = state.seenPackets.has(fingerprint);
+    state.seenPackets.add(fingerprint);
+    state.stats.rx++; updateStats();
+
+    // Friends inbox matcher: identity code, every friend code, then broadcast.
+    const candidates = [
+      { label: 'for you', secret: identity.secret },
+      ...friends.map((f) => ({ label: `shared with ${f.name}`, secret: f.secret })),
+      { label: 'broadcast', secret: BROADCAST_SECRET },
+    ];
+    let decrypted = null, matched = null;
+    for (const candidate of candidates) {
+      const result = await decryptEncryptedPacket(packet, candidate.secret);
+      if (result.ok) { decrypted = result; matched = candidate; break; }
+    }
+
+    const carried = !duplicate && parsed.ttl > 0 ? enqueueDtn(packet) : false;
+    if (decrypted) {
+      state.lastMessage = decrypted.text;
+      addLog('rx', decrypted.text,
+        `<span class="tag">🔐 DECRYPTED · ${escapeHtml(matched.label)}</span><span>${nowTime()}</span>` +
+        `<span>from ${escapeHtml(decrypted.sender || 'unknown')}</span><span>ID ${parsed.messageId}</span>` +
+        `<span>TTL ${parsed.ttl}</span><span>confidence ${Math.round(confidence * 100)}%</span>`);
+      logEvent(`Optical RX decrypted "${decrypted.text}" (${matched.label}).`);
+      const flash = $('alertFlash');
+      flash.classList.remove('flash'); void flash.offsetWidth; flash.classList.add('flash');
+      navigator.vibrate?.([100, 50, 100]);
+      if (els.bridge.checked) {
+        await uploadOrQueue({
+          messageId: parsed.messageId, ttl: parsed.ttl, hops: parsed.ttl,
+          text: decrypted.text, receivedAt: new Date().toISOString(), source: 'chromapulse',
+        });
+      }
+    } else {
+      addLog('relay', `Encrypted packet #${parsed.messageId}`,
+        `<span class="tag pending">${carried ? 'DTN CARRIED' : 'NOT FOR YOU'}</span><span>${nowTime()}</span>` +
+        `<span>tag ${parsed.recipientTagHex.slice(0, 8)}</span><span>TTL ${parsed.ttl}</span>` +
+        `<span>confidence ${Math.round(confidence * 100)}%</span>`);
+      logEvent(`Optical packet carried for tag ${parsed.recipientTagHex.slice(0, 8)}; no matching friend key.`);
+    }
+
+    if (els.relay.checked && carried && parsed.ttl > 0) {
+      logEvent('Auto-carry armed. Use “Forward next packet” when the next device is facing this screen.');
+    }
+  }
+
+  const opticalRx = new ChromaPulse.Receiver({
+    videoEl: els.cameraVideo,
+    canvasEl: els.opticalCanvas,
+    onPacket: handleOpticalPacket,
+    onStatus: (text, locked) => {
+      els.calibrationPill.textContent = locked ? 'CALIBRATION LOCKED ✓' : text;
+      els.calibrationPill.classList.toggle('locked', locked);
+      els.rxState.textContent = locked ? 'OPTICAL LOCK' : 'CAMERA ON';
+      els.rxState.className = 'chip' + (locked ? ' live' : ' busy');
+      els.lock.textContent = locked ? 'LOCKED ✓' : 'CALIBRATING';
+    },
+    onProgress: (done, total, confidence) => {
+      els.opticalProgress.textContent = total ? `${done}/${total} bytes` : `${done} bytes`;
+      els.opticalConfidence.textContent = done ? `${Math.round(confidence * 100)}%` : '—';
+    },
+  });
+  let cameraOn = false, torchOn = false;
+
+  els.opticalSend.addEventListener('click', sendOpticalMessage);
+  els.opticalCancel.addEventListener('click', () => opticalTx.cancel());
+  $('fullscreenBtn').addEventListener('click', async () => {
+    try { await $('opticalBox').requestFullscreen(); } catch { logEvent('Fullscreen is not available in this browser.'); }
+  });
+  $('wakeBtn').addEventListener('click', async () => {
+    try {
+      if (wakeLock) { await wakeLock.release(); wakeLock = null; logEvent('Screen wake lock off.'); }
+      else { wakeLock = await navigator.wakeLock.request('screen'); logEvent('Screen will stay awake during pulses.'); }
+    } catch { logEvent('Wake Lock is not available in this browser.'); }
+  });
+  els.camera.addEventListener('click', async () => {
+    try {
+      if (cameraOn) {
+        opticalRx.stop(); cameraOn = false; torchOn = false;
+        els.camera.textContent = 'Start Camera Receiver'; els.camera.classList.remove('listening');
+        els.rxState.textContent = 'CAMERA OFF'; els.rxState.className = 'chip';
+        els.badgeMic.textContent = 'CAMERA OFF'; els.badgeMic.className = 'badge';
+        els.calibrationPill.textContent = 'CALIBRATION WAITING'; els.calibrationPill.classList.remove('locked');
+      } else {
+        await opticalRx.start(); cameraOn = true;
+        els.camera.textContent = 'Stop Camera Receiver'; els.camera.classList.add('listening');
+        els.badgeMic.textContent = '● CAMERA ON'; els.badgeMic.className = 'badge on';
+        logEvent('Rear camera on. Align the sender white box inside the guide.');
+      }
+    } catch (err) {
+      logEvent('⚠ Camera blocked: ' + err.message + ' (HTTPS or localhost required)');
+      els.rxState.textContent = 'CAMERA BLOCKED';
+    }
+  });
+  $('torchBtn').addEventListener('click', async () => {
+    try { torchOn = !torchOn; await opticalRx.setTorch(torchOn); logEvent('Torch ' + (torchOn ? 'on.' : 'off.')); }
+    catch (err) { torchOn = false; logEvent('⚠ ' + err.message); }
+  });
+
+  els.identityName.addEventListener('change', () => {
+    identity.name = els.identityName.value.trim(); saveJson(IDENTITY_KEY, identity); logEvent('Identity name saved.');
+  });
+  $('copyIdentityBtn').addEventListener('click', async () => {
+    await navigator.clipboard?.writeText(identity.secret); logEvent('Your GhostSignal code copied. Share it in person only.');
+  });
+  $('regenIdentityBtn').addEventListener('click', async () => {
+    identity.secret = randomCode(); saveJson(IDENTITY_KEY, identity); await renderFriends();
+    logEvent('New identity code generated. Friends must add the new code.');
+  });
+  $('addFriendBtn').addEventListener('click', async () => {
+    const name = els.friendName.value.trim(), secret = els.friendSecret.value.trim();
+    if (!name || !secret) { logEvent('⚠ Friend name and code are both required.'); return; }
+    friends.push({ id: crypto.randomUUID?.() || String(Date.now()), name, secret });
+    saveJson(FRIENDS_KEY, friends);
+    els.friendName.value = ''; els.friendSecret.value = '';
+    await renderFriends(); logEvent(`Friend ${name} added. Matching packets will decrypt automatically.`);
+  });
+  $('forwardDtnBtn').addEventListener('click', async () => {
+    const item = dtnQueue.find((entry) => parseEncryptedPacket(base64ToBytes(entry.packet)).ttl > 0);
+    if (!item) { logEvent('DTN queue has no forwardable packet.'); return; }
+    const packet = base64ToBytes(item.packet);
+    packet[3] -= 1; // TTL
+    packet[packet.length - 1] = crc8(packet.subarray(0, packet.length - 1));
+    if (await transmitOpticalPacket(packet, `DTN forward #${packet[2]}`)) {
+      item.attempts++; item.packet = bytesToBase64(packet);
+      if (packet[3] === 0) dtnQueue = dtnQueue.filter((entry) => entry !== item);
+      renderDtn(); state.stats.relay++; updateStats();
+      addLog('relay', `Forwarded encrypted packet #${packet[2]}`,
+        `<span class="tag">DTN FORWARDED</span><span>${nowTime()}</span><span>TTL ${packet[3]}</span>`);
+    }
+  });
+  $('clearDtnBtn').addEventListener('click', () => { dtnQueue = []; renderDtn(); logEvent('DTN carry queue cleared.'); });
+
+  renderFriends(); renderDtn();
+  els.badgeRelay.textContent = els.relay.checked ? '● CARRY ON' : 'RELAY OFF';
+  els.badgeRelay.className = 'badge' + (els.relay.checked ? ' warn' : '');
+
   /* PWA: cache the app shell so it opens with zero network after first load. */
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js')
@@ -601,5 +957,8 @@ if (typeof document !== 'undefined') {
 
   refreshCounter(); refreshNetBadge(); renderQueueState(); drawSpectrum(); updateStats();
   loadQueue().forEach((m) => upsertFeed(m, false));
-  logEvent('GhostSignal ready. Receiver: Start Listening. Sender: pick a preset, Send via Sound.');
+  els.frameSpeed.addEventListener('change', refreshCounter);
+  els.repeatCount.addEventListener('change', refreshCounter);
+  refreshCounter();
+  logEvent('GhostSignal ChromaPulse ready. Receiver: Start Camera. Sender: Transmit Light Pulse.');
 }

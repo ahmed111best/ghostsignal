@@ -3,12 +3,13 @@
    and queued uploads are handled by the store-and-forward logic in app.js. */
 'use strict';
 
-const CACHE = 'ghostsignal-v1';
+const CACHE = 'ghostsignal-v2-chromapulse';
 const SHELL = [
   './',
   'index.html',
   'styles.css',
   'app.js',
+  'optical.js',
   'manifest.json',
   'icon.svg',
 ];

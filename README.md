@@ -1,11 +1,41 @@
-# 👻 GhostSignal — Acoustic Emergency Messenger
+# 👻 GhostSignal — ChromaPulse Optical Messenger
 
-Send short emergency text messages between nearby devices **using audible sound waves**.
-No internet, no Wi-Fi, no Bluetooth, no backend required for the acoustic link.
-English and Arabic both work (UTF-8).
+Send short encrypted emergency messages between nearby devices **silently, using screen light pulses and a camera**.
+No internet, no Wi-Fi, no Bluetooth, and no backend required for the optical link.
+English and Arabic both work (UTF-8). The original acoustic FSK mode remains as a fallback.
 
 > **Scenario:** after an earthquake / flood / blackout, networks are down but every
 > phone still has a speaker and a microphone. GhostSignal turns them into a modem.
+
+## 🌈 ChromaPulse optical upgrade (default transport)
+
+GhostSignal was upgraded **in place**: the Linear dark theme (`#08090a` / `#0f1011` / `#191a1b`, accent `#5e6ad2`), Service Worker offline shell, Friends list, AES-GCM encryption, DTN carry queue, cloud bridge, and legacy acoustic fallback remain in the same project.
+
+### Optical frame
+
+- **1 byte per frame**, split into four 2-bit symbols in a white-bordered 2×2 grid.
+- `00` = red `#ef4444` · `01` = green `#22c55e` · `10` = blue `#3b82f6` · `11` = yellow `#eab308`.
+- A top black/white **clock bar flips on every byte**, so repeated bytes are never merged.
+- Before data, the four reference colors are shown in fixed positions for **600 ms**; the receiver samples them and calibrates nearest-color RGB classification for the room lighting.
+- Speeds: **150 ms/byte Normal** or **250 ms/byte Steady**, with 1–3 repeat passes, cancel, fullscreen pulse, and screen wake lock.
+
+### Encrypted packet transported by light
+
+```text
+[0x47][0x02][messageId][TTL][recipientTag 8B][AES-GCM IV 12B]
+[ciphertext length][AES-GCM ciphertext + auth tag][CRC-8]
+```
+
+The optical layer transports packet bytes unchanged. The receiver uses the rear camera (`facingMode: "environment"`), a centered alignment guide, calibration lock pill, clock-edge detection, calibrated RGB classification, and CRC-8 verification. A valid packet enters the **DTN Carry Queue** and the **Friends inbox matcher**; if its `recipientTag` matches your identity or a friend code, AES-GCM decryption happens automatically. Unknown packets stay encrypted while carried and can be forwarded by light with TTL − 1.
+
+### Friends + DTN
+
+- Each device generates a shareable `GS-…` identity code. Exchange codes in person and add friends once.
+- Friend secrets are stored only in browser `localStorage`; anyone with the unlocked device/browser profile may access them.
+- Carried packets are deduplicated by fingerprint, expire after 7 days, and forward from the DTN panel.
+- Optional extras: torch toggle where supported, optical confidence/progress, vibration + flash on decrypt, presentation mode, and the original cloud bridge/store-and-forward queue.
+
+> Optical range is line-of-sight and depends on screen brightness, camera quality, distance, angle, and ambient light. It is silent and nearby-only; it does not cross countries without a relay/bridge carrying the packet.
 
 ---
 
@@ -94,7 +124,7 @@ Open the page on two devices (or two browser windows). Microphone access needs
 
 ### Option B — frontend only (GitHub Pages)
 
-Deploy `index.html`, `styles.css`, `app.js`, `sw.js`, `manifest.json`, `icon.svg`
+Deploy `index.html`, `styles.css`, `app.js`, `optical.js`, `sw.js`, `manifest.json`, `icon.svg`
 to GitHub Pages (HTTPS ✔). The acoustic link works with no server at all.
 To use the bridge, paste your Render URL into the **Server URL** field.
 
@@ -146,15 +176,15 @@ this and asks for a resend).
 |---|---|
 | `index.html` | Responsive dark emergency UI |
 | `styles.css` | High-contrast styling, status badges, presentation mode |
-| `app.js` | FSK modem, packet framing, CRC-8, relay, bridge, queue (zero-dependency) |
+| `app.js` | Friends, AES-GCM packets, DTN queue, bridge, legacy FSK fallback |
+| `optical.js` | ChromaPulse 4-color encoder/decoder, calibration, clock-edge receiver |
 | `sw.js` + `manifest.json` + `icon.svg` | PWA offline shell |
 | `server.js` + `package.json` | Express bridge: dedup upload, SSE feed, static hosting |
 | `test.js` | Packet-layer unit tests (`npm test`) |
 
 ## ⚠️ Honest limits
 
-- Audible tones are **not private** — anyone in earshot with the app can decode.
-  This is an emergency beacon, not encryption.
+- Broadcast optical packets use a public broadcast key and are readable by any GhostSignal device. Friend packets are AES-GCM encrypted, but the light pattern itself is visible to cameras.
 - Message IDs are 1 byte (0–255), so ID collisions are possible across many
   senders; the server treats the first copy as canonical.
 - Range/reliability depend on speaker, mic, and room noise. Slow mode and
