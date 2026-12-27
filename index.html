@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#070b12">
+<meta name="description" content="GhostSignal — offline emergency text messages between nearby devices using audible sound waves. No internet, Wi-Fi, or Bluetooth required.">
+<title>GhostSignal — Acoustic Emergency Messenger</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo" aria-hidden="true"><span></span><span></span><span></span></div>
+    <div>
+      <h1>GHOST<span>SIGNAL</span></h1>
+      <p>Emergency text by sound · No internet · No Wi-Fi · No Bluetooth</p>
+    </div>
+  </div>
+  <div class="badges" aria-live="polite">
+    <span class="badge" id="badgeNet">● OFFLINE-READY</span>
+    <span class="badge" id="badgeMic">MIC OFF</span>
+    <span class="badge" id="badgeBridge">BRIDGE OFF</span>
+    <span class="badge" id="badgeRelay">RELAY OFF</span>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ================= TRANSMIT ================= -->
+  <section class="panel tx" aria-labelledby="txTitle">
+    <div class="panel-head">
+      <h2 id="txTitle">📡 Transmit</h2>
+      <span class="chip" id="txState">IDLE</span>
+    </div>
+
+    <label class="field-label" for="msgInput">Emergency message</label>
+    <textarea id="msgInput" rows="2" maxlength="120" placeholder="Type a short message… English or عربي" autocomplete="off">HELP</textarea>
+    <div class="counter-row">
+      <span id="byteCounter">4 / 48 bytes</span>
+      <span id="etaLabel">≈ 4.4 s on air</span>
+    </div>
+    <div class="bytebar"><div id="byteBarFill"></div></div>
+
+    <div class="presets" role="group" aria-label="Quick emergency presets">
+      <button type="button" class="preset danger" data-preset="HELP">🆘 HELP</button>
+      <button type="button" class="preset ok" data-preset="SAFE">✅ SAFE</button>
+      <button type="button" class="preset" data-preset="MEET GATE">🚪 MEET GATE</button>
+      <button type="button" class="preset danger" data-preset="نجدة">🆘 نجدة</button>
+      <button type="button" class="preset ok" data-preset="أنا بخير">✅ أنا بخير</button>
+      <button type="button" class="preset" data-preset="قابلني عند البوابة">🚪 قابلني عند البوابة</button>
+    </div>
+
+    <button type="button" id="sendBtn" class="send-btn">🔊 SEND VIA SOUND</button>
+    <div class="tx-progress"><div id="txProgressFill"></div></div>
+    <p class="hint">Keep devices 0.3–3 m apart, volume up. The receiver must press “Start Listening” first.</p>
+
+    <details class="advanced">
+      <summary>⚙️ Advanced</summary>
+      <label class="field-label" for="bitRate">Bit duration (channel speed)</label>
+      <select id="bitRate">
+        <option value="120" selected>Normal — 120 ms/bit (quieter rooms)</option>
+        <option value="180">Slow / Noisy Room — 180 ms/bit (more reliable)</option>
+      </select>
+      <label class="field-label" for="volume">Transmit volume</label>
+      <input type="range" id="volume" min="10" max="100" value="85">
+      <div class="row-btns">
+        <button type="button" id="selfTestBtn" class="ghost-btn">🔎 Speaker + Mic self-test</button>
+        <button type="button" id="presentBtn" class="ghost-btn">🎥 Presentation mode</button>
+      </div>
+      <p class="hint" id="selfTestResult">Self-test plays 1200 → 1600 → 2000 Hz and checks the mic hears each tone.</p>
+    </details>
+  </section>
+
+  <!-- ================= RECEIVE ================= -->
+  <section class="panel rx" aria-labelledby="rxTitle">
+    <div class="panel-head">
+      <h2 id="rxTitle">🎙️ Receive</h2>
+      <span class="chip" id="rxState">NOT LISTENING</span>
+    </div>
+
+    <button type="button" id="listenBtn" class="listen-btn">🎙️ START LISTENING</button>
+
+    <canvas id="spectrum" width="640" height="220" aria-label="Live signal levels for 1200, 1600 and 2000 hertz"></canvas>
+    <div class="freq-labels"><span>1200 Hz · bit 0</span><span>1600 Hz · preamble</span><span>2000 Hz · bit 1</span></div>
+
+    <div class="quality">
+      <div><span>Signal</span><strong id="signalQuality">—</strong></div>
+      <div><span>Channel</span><strong id="channelQuality">—</strong></div>
+      <div><span>Lock</span><strong id="lockState">SEARCHING</strong></div>
+    </div>
+
+    <label class="switch-row">
+      <span><strong>Auto-Relay (1 hop)</strong><small>Re-broadcast valid messages once, TTL − 1</small></span>
+      <input type="checkbox" id="relayToggle">
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+
+    <div class="stats" aria-label="Statistics">
+      <div><strong id="statRx">0</strong><span>received</span></div>
+      <div><strong id="statTx">0</strong><span>sent</span></div>
+      <div><strong id="statRelay">0</strong><span>relayed</span></div>
+      <div><strong id="statCrc">0</strong><span>CRC errors</span></div>
+    </div>
+  </section>
+
+  <!-- ================= BRIDGE + FEED ================= -->
+  <section class="panel bridge" aria-labelledby="bridgeTitle">
+    <div class="panel-head">
+      <h2 id="bridgeTitle">🌉 Acoustic-to-Cloud Bridge</h2>
+      <span class="chip" id="queueState">QUEUE 0</span>
+    </div>
+    <p class="hint">One device with internet uploads every CRC-valid acoustic message to the server. Duplicates are dropped by message ID. Offline messages wait in a store-and-forward queue and sync automatically when the network returns.</p>
+
+    <label class="switch-row">
+      <span><strong>Bridge to cloud</strong><small>Upload received messages + live incident feed (SSE)</small></span>
+      <input type="checkbox" id="bridgeToggle">
+      <span class="switch" aria-hidden="true"></span>
+    </label>
+
+    <label class="field-label" for="serverUrl">Server URL</label>
+    <input type="url" id="serverUrl" placeholder="https://your-app.onrender.com" autocomplete="off" spellcheck="false">
+    <div class="row-btns">
+      <button type="button" id="syncBtn" class="ghost-btn">↻ Sync queue now</button>
+      <button type="button" id="exportBtn" class="ghost-btn">⬇ Export messages (.json)</button>
+      <button type="button" id="copyBtn" class="ghost-btn">⧉ Copy last message</button>
+    </div>
+
+    <h3 class="subhead">🚨 Live Incident Feed</h3>
+    <ul id="feedList" class="feed"><li class="empty">Bridge is off. Turn it on to see server messages live.</li></ul>
+  </section>
+
+  <!-- ================= LOG ================= -->
+  <section class="panel log-panel" aria-labelledby="logTitle">
+    <div class="panel-head">
+      <h2 id="logTitle">🧾 Message Log</h2>
+      <button type="button" id="clearLogBtn" class="ghost-btn small">Clear</button>
+    </div>
+    <ul id="logList" class="log"><li class="empty">No messages yet. Received, sent, relayed and CRC errors appear here.</li></ul>
+    <h3 class="subhead">Event console</h3>
+    <pre id="eventConsole" aria-live="polite"></pre>
+  </section>
+</main>
+
+<footer>
+  <p>Protocol: preamble 1600 Hz/360 ms · bit 0 = 1200 Hz · bit 1 = 2000 Hz · packet [ID][TTL][LEN][UTF-8 payload ≤ 48 B][CRC-8]. Works fully offline after first load (PWA).</p>
+</footer>
+
+<div id="alertFlash" aria-hidden="true"></div>
+<script src="app.js"></script>
+</body>
+</html>

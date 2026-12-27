@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.19.2"},"description":"Offline emergency text messages between nearby devices using audible FSK sound waves, with an acoustic-to-cloud bridge.","engines":{"node":">=18"},"license":"MIT","main":"server.js","name":"ghostsignal","scripts":{"start":"node server.js","test":"node test.js"},"version":"1.0.0"}
